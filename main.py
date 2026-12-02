@@ -88,7 +88,6 @@ def extract_audio_sync(video_id: str) -> tuple[str, str, dict]:
     url = f"https://www.youtube.com/watch?v={video_id}"
     cookie_file = get_cookie_file()
 
-    # 1 cliente por tentativa = metade do tempo de extração
     client_attempts = (
         [["web"], ["ios"]]
         if cookie_file
@@ -134,7 +133,6 @@ async def get_audio_info(video_id: str) -> tuple[str, str, dict]:
     if cached and (now - cached[3]) < CACHE_TTL_SEC:
         return cached[0], cached[1], cached[2]
 
-    # Evita rodar yt-dlp 2x quando o celular manda duas requisições juntas
     task = IN_FLIGHT.get(video_id)
     if task is None:
         task = asyncio.create_task(asyncio.to_thread(extract_audio_sync, video_id))
