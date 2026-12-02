@@ -20,45 +20,28 @@ IN_FLIGHT: dict[str, asyncio.Task] = {}
 EXTRACT_LOCK = asyncio.Semaphore(1)
 CACHE_TTL_SEC = 1800
 
-INNERTUBE_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+# Memoriza o último provedor público que funcionou para responder mais rápido nas próximas faixas
+LAST_GOOD_PROVIDER: tuple[str, str] | None = None
 
-INNERTUBE_CLIENTS = [
-    {
-        "name": "innertube_android_vr",
-        "headers": {
-            "Content-Type": "application/json",
-            "User-Agent": "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-            "X-YouTube-Client-Name": "28",
-            "X-YouTube-Client-Version": "1.60.19",
-        },
-        "client_body": {
-            "clientName": "ANDROID_VR",
-            "clientVersion": "1.60.19",
-            "androidSdkVersion": 32,
-            "hl": "pt",
-            "gl": "BR",
-        },
-    },
-    {
-        "name": "innertube_ios",
-        "headers": {
-            "Content-Type": "application/json",
-            "User-Agent": "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
-            "X-YouTube-Client-Name": "5",
-            "X-YouTube-Client-Version": "20.10.4",
-        },
-        "client_body": {
-            "clientName": "IOS",
-            "clientVersion": "20.10.4",
-            "deviceMake": "Apple",
-            "deviceModel": "iPhone16,2",
-            "osName": "iPhone",
-            "osVersion": "18.3.2.22D82",
-            "hl": "pt",
-            "gl": "BR",
-        },
-    },
+PIPED_INSTANCES = [
+    "https://pipedapi.kavin.rocks",
+    "https://pipedapi.adminforge.de",
+    "https://api.piped.private.coffee",
+    "https://pipedapi.darkness.services",
+    "https://pipedapi.drgns.space",
 ]
+
+INVIDIOUS_INSTANCES = [
+    "https://inv.nadeko.net",
+    "https://invidious.nerdvpn.de",
+    "https://yewtu.be",
+    "https://invidious.f5.si",
+]
+
+BROWSER_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3_2 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1"
+)
 
 http_client: httpx.AsyncClient | None = None
 
@@ -159,6 +142,207 @@ def is_direct_http_url(url: str | None, protocol: str = "") -> bool:
     return low_url.startswith(("https://", "http://"))
 
 
+async def probe_stream_ok(stream_url: str, headers: dict) -> bool:
+    assert http_client is not None
+    try:
+        r = await http_client.get(
+            stream_url,
+            headers={
+                "User-Agent": headers.get("User-Agent", BROWSER_UA),
+                "Range": "bytes=0-511",
+            },
+            timeout=httpx.Timeout(5.0, connect=3.5),
+        )
+        return r.status_code in (200, 206)
+    except Exception:
+        return False
+
+
+async def try_piped_instance(base_url: str, video_id: str, attempts_log: list[dict]) -> tuple[str, str, dict, str] | None:
+    assert http_client is not None
+    t_start = time.time()
+    host = base_url.replace("https://", "")
+    label = f"piped:{host}"
+    try:
+        res = await http_client.get(
+            f"{base_url}/streams/{video_id}",
+            headers={"User-Agent": BROWSER_UA, "Accept": "application/json"},
+            timeout=httpx.Timeout(5.5, connect=3.5),
+        )
+        if res.status_code != 200:
+            attempts_log.append({
+                "client": label,
+                "ok": False,
+                "sec": round(time.time() - t_start, 2),
+                "error": f"HTTP {res.status_code}",
+            })
+            return None
+
+        data = res.json()
+        streams = data.get("audioStreams") or []
+        valid = [s for s in streams if is_direct_http_url(s.get("url"))]
+        if not valid:
+            attempts_log.append({
+                "client": label,
+                "ok": False,
+                "sec": round(time.time() - t_start, 2),
+                "error": str(data.get("message") or data.get("error") or "Sem audioStreams")[:140],
+            })
+            return None
+
+        # Prioriza audio/mp4 (AAC/M4A) para compatibilidade total no iOS/Safari
+        m4a = [s for s in valid if "mp4" in str(s.get("mimeType", "")).lower()]
+        chosen = sorted(
+            m4a or valid,
+            key=lambda x: int(x.get("bitrate") or 0),
+            reverse=True,
+        )[0]
+
+        stream_url = chosen["url"]
+        mime = str(chosen.get("mimeType") or "audio/mp4").split(";")[0]
+        headers = {"User-Agent": BROWSER_UA}
+
+        if not await probe_stream_ok(stream_url, headers):
+            attempts_log.append({
+                "client": label,
+                "ok": False,
+                "sec": round(time.time() - t_start, 2),
+                "error": "Stream recusado no probe (403/timeout)",
+            })
+            return None
+
+        attempts_log.append({
+            "client": label,
+            "ok": True,
+            "sec": round(time.time() - t_start, 2),
+            "mime": mime,
+        })
+        return stream_url, mime, headers, label
+    except Exception as exc:
+        attempts_log.append({
+            "client": label,
+            "ok": False,
+            "sec": round(time.time() - t_start, 2),
+            "error": f"{type(exc).__name__}: {str(exc)[:120]}",
+        })
+        return None
+
+
+async def try_invidious_instance(base_url: str, video_id: str, attempts_log: list[dict]) -> tuple[str, str, dict, str] | None:
+    assert http_client is not None
+    t_start = time.time()
+    host = base_url.replace("https://", "")
+    label = f"invidious:{host}"
+    try:
+        res = await http_client.get(
+            f"{base_url}/api/v1/videos/{video_id}?local=true",
+            headers={"User-Agent": BROWSER_UA, "Accept": "application/json"},
+            timeout=httpx.Timeout(5.5, connect=3.5),
+        )
+        if res.status_code != 200:
+            attempts_log.append({
+                "client": label,
+                "ok": False,
+                "sec": round(time.time() - t_start, 2),
+                "error": f"HTTP {res.status_code}",
+            })
+            return None
+
+        data = res.json()
+        adaptive = data.get("adaptiveFormats") or []
+        progressive = data.get("formatStreams") or []
+
+        def normalize_url(u: str | None) -> str | None:
+            if not u:
+                return None
+            if u.startswith("/"):
+                return f"{base_url}{u}"
+            return u
+
+        candidates: list[tuple[int, str, str]] = []
+        for f in adaptive:
+            t = str(f.get("type") or "").lower()
+            u = normalize_url(f.get("url"))
+            if t.startswith("audio/") and is_direct_http_url(u):
+                prio = 3 if "audio/mp4" in t else 1
+                mime = t.split(";")[0]
+                candidates.append((prio * 1000000 + int(f.get("bitrate") or 0), u, mime))
+
+        for f in progressive:
+            t = str(f.get("type") or "").lower()
+            u = normalize_url(f.get("url"))
+            if "video/mp4" in t and is_direct_http_url(u):
+                prio = 2
+                mime = "video/mp4"
+                candidates.append((prio * 1000000, u, mime))
+
+        if not candidates:
+            attempts_log.append({
+                "client": label,
+                "ok": False,
+                "sec": round(time.time() - t_start, 2),
+                "error": str(data.get("error") or "Sem formatos de áudio")[:140],
+            })
+            return None
+
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        _, stream_url, mime = candidates[0]
+        headers = {"User-Agent": BROWSER_UA}
+
+        if not await probe_stream_ok(stream_url, headers):
+            attempts_log.append({
+                "client": label,
+                "ok": False,
+                "sec": round(time.time() - t_start, 2),
+                "error": "Stream recusado no probe (403/timeout)",
+            })
+            return None
+
+        attempts_log.append({
+            "client": label,
+            "ok": True,
+            "sec": round(time.time() - t_start, 2),
+            "mime": mime,
+        })
+        return stream_url, mime, headers, label
+    except Exception as exc:
+        attempts_log.append({
+            "client": label,
+            "ok": False,
+            "sec": round(time.time() - t_start, 2),
+            "error": f"{type(exc).__name__}: {str(exc)[:120]}",
+        })
+        return None
+
+
+async def try_public_providers(video_id: str, attempts_log: list[dict]) -> tuple[str, str, dict, str] | None:
+    global LAST_GOOD_PROVIDER
+    providers: list[tuple[str, str]] = []
+    if LAST_GOOD_PROVIDER:
+        providers.append(LAST_GOOD_PROVIDER)
+
+    for url in PIPED_INSTANCES:
+        item = ("piped", url)
+        if item not in providers:
+            providers.append(item)
+
+    for url in INVIDIOUS_INSTANCES:
+        item = ("invidious", url)
+        if item not in providers:
+            providers.append(item)
+
+    for kind, base_url in providers:
+        if kind == "piped":
+            res = await try_piped_instance(base_url, video_id, attempts_log)
+        else:
+            res = await try_invidious_instance(base_url, video_id, attempts_log)
+        if res:
+            LAST_GOOD_PROVIDER = (kind, base_url)
+            return res
+
+    return None
+
+
 def pick_best_direct_audio(info: dict) -> tuple[str, str, dict, str] | None:
     base_headers = info.get("http_headers") or {}
     formats = info.get("formats") or []
@@ -174,7 +358,6 @@ def pick_best_direct_audio(info: dict) -> tuple[str, str, dict, str] | None:
         if is_direct_http_url(url, proto):
             direct_formats.append(f)
 
-    # 1. Prioridade máxima: áudio puro M4A/AAC (ideal para iOS/Safari)
     m4a_audio = [
         f for f in direct_formats
         if str(f.get("vcodec") or "none").lower() == "none"
@@ -200,7 +383,6 @@ def pick_best_direct_audio(info: dict) -> tuple[str, str, dict, str] | None:
             f"id:{best.get('format_id')}/m4a",
         )
 
-    # 2. Segunda opção (compatível com iOS/Safari): MP4 progressivo com AAC (ex: itag 18)
     mp4_prog = [
         f for f in direct_formats
         if str(f.get("ext") or "").lower() == "mp4"
@@ -223,7 +405,6 @@ def pick_best_direct_audio(info: dict) -> tuple[str, str, dict, str] | None:
             f"id:{best.get('format_id')}/mp4",
         )
 
-    # 3. Terceira opção: áudio puro WebM/Opus (Chrome/Firefox/Android)
     other_audio = [
         f for f in direct_formats
         if str(f.get("vcodec") or "none").lower() == "none"
@@ -243,7 +424,6 @@ def pick_best_direct_audio(info: dict) -> tuple[str, str, dict, str] | None:
             f"id:{best.get('format_id')}/{ext or 'audio'}",
         )
 
-    # 4. Fallback: URL direta no objeto principal
     top_url = info.get("url")
     if is_direct_http_url(top_url, str(info.get("protocol") or "")):
         ext = str(info.get("ext") or "m4a").lower()
@@ -253,114 +433,13 @@ def pick_best_direct_audio(info: dict) -> tuple[str, str, dict, str] | None:
     return None
 
 
-async def try_innertube_direct(video_id: str, attempts_log: list[dict]) -> tuple[str, str, dict, str] | None:
-    assert http_client is not None
-    for cfg in INNERTUBE_CLIENTS:
-        t_start = time.time()
-        payload = {
-            "videoId": video_id,
-            "context": {"client": cfg["client_body"]},
-            "contentCheckOk": True,
-            "racyCheckOk": True,
-        }
-        try:
-            res = await http_client.post(
-                INNERTUBE_URL,
-                json=payload,
-                headers=cfg["headers"],
-                timeout=httpx.Timeout(6.0, connect=4.0),
-            )
-            if res.status_code != 200:
-                attempts_log.append({
-                    "client": cfg["name"],
-                    "ok": False,
-                    "sec": round(time.time() - t_start, 2),
-                    "error": f"HTTP {res.status_code}",
-                })
-                continue
-
-            data = res.json()
-            playability = data.get("playabilityStatus") or {}
-            status = playability.get("status")
-            streaming = data.get("streamingData") or {}
-            adaptive = streaming.get("adaptiveFormats") or []
-            progressive = streaming.get("formats") or []
-
-            audio_formats = [
-                f for f in adaptive
-                if str(f.get("mimeType", "")).startswith("audio/") and is_direct_http_url(f.get("url"))
-            ]
-            mp4_audio = [
-                f for f in audio_formats
-                if "audio/mp4" in str(f.get("mimeType", "")).lower()
-            ]
-            chosen_list = sorted(
-                mp4_audio or audio_formats,
-                key=lambda x: (1 if x.get("itag") == 140 else 0, int(x.get("bitrate") or 0)),
-                reverse=True,
-            )
-
-            if not chosen_list:
-                prog_mp4 = [
-                    f for f in progressive
-                    if "video/mp4" in str(f.get("mimeType", "")).lower() and is_direct_http_url(f.get("url"))
-                ]
-                chosen_list = sorted(
-                    prog_mp4,
-                    key=lambda x: (1 if x.get("itag") == 18 else 0, -(int(x.get("height") or 9999))),
-                    reverse=True,
-                )
-
-            if chosen_list:
-                best = chosen_list[0]
-                mime = str(best.get("mimeType", "audio/mp4")).split(";")[0]
-                headers = {"User-Agent": cfg["headers"]["User-Agent"]}
-                attempts_log.append({
-                    "client": cfg["name"],
-                    "ok": True,
-                    "sec": round(time.time() - t_start, 2),
-                    "itag": best.get("itag"),
-                })
-                return best["url"], mime, headers, cfg["name"]
-
-            reason = playability.get("reason") or status or "Sem URL direta de áudio"
-            attempts_log.append({
-                "client": cfg["name"],
-                "ok": False,
-                "sec": round(time.time() - t_start, 2),
-                "error": str(reason)[:160],
-            })
-        except Exception as exc:
-            attempts_log.append({
-                "client": cfg["name"],
-                "ok": False,
-                "sec": round(time.time() - t_start, 2),
-                "error": f"{type(exc).__name__}: {str(exc)[:140]}",
-            })
-    return None
-
-
 def extract_ytdlp_sync(video_id: str, attempts_log: list[dict]) -> tuple[str, str, dict, str]:
     url = f"https://www.youtube.com/watch?v={video_id}"
     cookie_file = get_cookie_file()
     deno_path = get_deno_path()
     js_runtimes = {"deno": {"path": deno_path}} if deno_path else {"deno": {}}
 
-    # Com cookies, prioriza os clientes autenticados + EJS via Deno
-    if cookie_file:
-        client_attempts = [
-            ("web", True),
-            ("tv", True),
-            ("mweb", True),
-            ("android_vr", False),
-        ]
-    else:
-        client_attempts = [
-            ("android_vr", False),
-            ("web", False),
-            ("tv", False),
-        ]
-
+    client_attempts = [("web", True), ("tv", True)] if cookie_file else [("android_vr", False), ("web", False)]
     last_error = "Nenhum extrator retornou áudio direto"
 
     for client_name, use_cookies in client_attempts:
@@ -380,8 +459,8 @@ def extract_ytdlp_sync(video_id: str, attempts_log: list[dict]) -> tuple[str, st
             "noplaylist": True,
             "skip_download": True,
             "cachedir": False,
-            "socket_timeout": 12,
-            "retries": 1,
+            "socket_timeout": 10,
+            "retries": 0,
             "extractor_retries": 0,
             "js_runtimes": js_runtimes,
             "extractor_args": {"youtube": yt_args},
@@ -404,16 +483,12 @@ def extract_ytdlp_sync(video_id: str, attempts_log: list[dict]) -> tuple[str, st
                         })
                         return stream_url, mime, headers, label
 
-                    avail = [
-                        f"{f.get('format_id')}:{f.get('ext')}:{f.get('protocol')}"
-                        for f in (info.get("formats") or [])[:8]
-                    ]
-                    last_error = f"Sem stream direto em {label} (disponíveis: {avail})"
+                    last_error = f"Sem stream direto em {label}"
                     entry = {
                         "client": label,
                         "ok": False,
                         "sec": round(time.time() - t_start, 2),
-                        "error": last_error[:180],
+                        "error": last_error,
                     }
                     if logger.warnings:
                         entry["warnings"] = logger.warnings
@@ -436,13 +511,12 @@ def extract_ytdlp_sync(video_id: str, attempts_log: list[dict]) -> tuple[str, st
 async def extract_audio_best(video_id: str) -> tuple[str, str, dict, str, list[dict]]:
     attempts_log: list[dict] = []
 
-    # Se não houver cookies configurados, tenta Innertube direto primeiro
-    if not has_cookies_configured():
-        direct = await try_innertube_direct(video_id, attempts_log)
-        if direct:
-            return direct[0], direct[1], direct[2], direct[3], attempts_log
+    # 1. Primeiro tenta instâncias públicas (Piped / Invidious) — leve e fora do IP do Render
+    pub = await try_public_providers(video_id, attempts_log)
+    if pub:
+        return pub[0], pub[1], pub[2], pub[3], attempts_log
 
-    # Extração via yt-dlp com Deno (EJS) e cookies
+    # 2. Fallback final: yt-dlp + Deno + cookies
     async with EXTRACT_LOCK:
         stream_url, mime, headers, source = await asyncio.to_thread(
             extract_ytdlp_sync, video_id, attempts_log
@@ -484,7 +558,8 @@ async def root():
     return {
         "status": "ok",
         "service": "ssd-music-audio",
-        "engine": "ytdlp+deno",
+        "engine": "piped+invidious+ytdlp",
+        "last_good_provider": LAST_GOOD_PROVIDER[1] if LAST_GOOD_PROVIDER else None,
         "yt_dlp_version": yt_dlp.version.__version__,
         "has_deno": bool(get_deno_path()),
     }
@@ -505,7 +580,7 @@ async def debug_audio(video_id: str):
         probe = await http_client.get(
             stream_url,
             headers={
-                "User-Agent": ydl_headers.get("User-Agent", "Mozilla/5.0"),
+                "User-Agent": ydl_headers.get("User-Agent", BROWSER_UA),
                 "Range": "bytes=0-1023",
             },
             timeout=httpx.Timeout(10.0, connect=6.0),
@@ -575,7 +650,7 @@ async def proxy_audio(video_id: str, request: Request):
     async def open_upstream(force_refresh: bool):
         stream_url, mime, ydl_headers = await get_audio_info(video_id, force_refresh=force_refresh)
         upstream_headers = {
-            "User-Agent": ydl_headers.get("User-Agent", "Mozilla/5.0"),
+            "User-Agent": ydl_headers.get("User-Agent", BROWSER_UA),
             "Accept": "*/*",
         }
         if "range" in request.headers:
@@ -589,7 +664,6 @@ async def proxy_audio(video_id: str, request: Request):
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Falha ao extrair áudio: {exc}")
 
-    # Se o link do cache expirou (403/410), renova automaticamente uma vez
     if r.status_code not in (200, 206) and was_cached:
         await r.aclose()
         try:
