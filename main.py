@@ -11,13 +11,8 @@ from fastapi.responses import StreamingResponse
 
 STREAM_CACHE: dict[str, tuple[str, str, dict, float]] = {}
 IN_FLIGHT: dict[str, asyncio.Task] = {}
-CACHE_TTL_SEC = 1800  # 30 minutos
-
-PIPED_INSTANCES = [
-    "https://pipedapi.kavin.rocks",
-    "https://pipedapi.adminforge.de",
-    "https://api.piped.private.coffee",
-]
+EXTRACT_LOCK = asyncio.Semaphore(1)  # Impede travar a CPU 0.1 do plano grátis
+CACHE_TTL_SEC = 1800
 
 http_client: httpx.AsyncClient | None = None
 
@@ -26,9 +21,9 @@ http_client: httpx.AsyncClient | None = None
 async def lifespan(_: FastAPI):
     global http_client
     http_client = httpx.AsyncClient(
-        timeout=httpx.Timeout(25.0, connect=8.0),
+        timeout=httpx.Timeout(20.0, connect=6.0),
         follow_redirects=True,
-        limits=httpx.Limits(max_connections=60, max_keepalive_connections=25),
+        limits=httpx.Limits(max_connections=40, max_keepalive_connections=15),
     )
     yield
     await http_client.aclose()
@@ -59,50 +54,22 @@ def get_cookie_file() -> str | None:
     return None
 
 
-def try_piped_fallback(video_id: str) -> tuple[str, str, dict] | None:
-    for base in PIPED_INSTANCES:
-        try:
-            with httpx.Client(timeout=6.0) as c:
-                res = c.get(f"{base}/streams/{video_id}")
-                if res.status_code != 200:
-                    continue
-                streams = res.json().get("audioStreams") or []
-                mp4_streams = [
-                    s for s in streams
-                    if "mp4" in str(s.get("mimeType", "")).lower() and s.get("url")
-                ]
-                chosen = sorted(
-                    mp4_streams or [s for s in streams if s.get("url")],
-                    key=lambda x: int(x.get("bitrate") or 0),
-                    reverse=True,
-                )
-                if chosen:
-                    mime = str(chosen[0].get("mimeType", "audio/mp4")).split(";")[0]
-                    return chosen[0]["url"], mime, {}
-        except Exception:
-            continue
-    return None
-
-
-def extract_audio_sync(video_id: str) -> tuple[str, str, dict]:
+def extract_audio_sync(video_id: str) -> tuple[str, str, dict, str]:
     url = f"https://www.youtube.com/watch?v={video_id}"
     cookie_file = get_cookie_file()
 
-    client_attempts = (
-        [["web"], ["ios"]]
-        if cookie_file
-        else [["android_vr"], ["ios"], ["tv_embedded"]]
-    )
-
+    client_attempts = [["web"], ["mweb"]] if cookie_file else [["android_vr"], ["ios"]]
     last_error = "Nenhum extrator retornou áudio"
+
     for clients in client_attempts:
         ydl_opts = {
-            "format": "140/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best",
+            "format": "140/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio",
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
             "skip_download": True,
-            "socket_timeout": 8,
+            "socket_timeout": 5,
+            "retries": 0,
             "extractor_args": {"youtube": {"player_client": clients}},
         }
         if cookie_file:
@@ -116,13 +83,9 @@ def extract_audio_sync(video_id: str) -> tuple[str, str, dict]:
                     ext = info.get("ext", "m4a")
                     mime = "audio/mp4" if ext in ("m4a", "mp4") else "audio/mpeg"
                     headers = info.get("http_headers") or {}
-                    return stream_url, mime, headers
+                    return stream_url, mime, headers, clients[0]
         except Exception as exc:
             last_error = str(exc)
-
-    piped = try_piped_fallback(video_id)
-    if piped:
-        return piped
 
     raise RuntimeError(last_error)
 
@@ -135,11 +98,16 @@ async def get_audio_info(video_id: str) -> tuple[str, str, dict]:
 
     task = IN_FLIGHT.get(video_id)
     if task is None:
-        task = asyncio.create_task(asyncio.to_thread(extract_audio_sync, video_id))
+        async def _run():
+            async with EXTRACT_LOCK:
+                stream_url, mime, headers, _ = await asyncio.to_thread(extract_audio_sync, video_id)
+                return stream_url, mime, headers
+
+        task = asyncio.create_task(_run())
         IN_FLIGHT[video_id] = task
         try:
             stream_url, mime, headers = await task
-            if len(STREAM_CACHE) > 300:
+            if len(STREAM_CACHE) > 250:
                 STREAM_CACHE.clear()
             STREAM_CACHE[video_id] = (stream_url, mime, headers, time.time())
             return stream_url, mime, headers
@@ -159,15 +127,31 @@ async def health():
     return {"status": "ok", "service": "ssd-music-audio"}
 
 
+@app.get("/debug/{video_id}")
+async def debug_audio(video_id: str):
+    t0 = time.time()
+    try:
+        async with EXTRACT_LOCK:
+            _, mime, _, client_used = await asyncio.to_thread(extract_audio_sync, video_id)
+        return {
+            "ok": True,
+            "seconds": round(time.time() - t0, 2),
+            "client": client_used,
+            "mime": mime,
+            "has_cookies": bool(get_cookie_file()),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "seconds": round(time.time() - t0, 2),
+            "has_cookies": bool(get_cookie_file()),
+            "error": str(exc),
+        }
+
+
 @app.get("/prepare/{video_id}")
 async def prepare_audio(video_id: str):
-    if not video_id or len(video_id) > 20:
-        return {"ready": False}
-    try:
-        await get_audio_info(video_id)
-        return {"ready": True}
-    except Exception:
-        return {"ready": False}
+    return {"ready": video_id in STREAM_CACHE}
 
 
 @app.api_route("/audio/{video_id}", methods=["GET", "HEAD"])
