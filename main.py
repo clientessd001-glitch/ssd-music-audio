@@ -1,5 +1,6 @@
 import asyncio
 import os
+import shutil
 import time
 from contextlib import asynccontextmanager
 
@@ -40,14 +41,24 @@ app.add_middleware(
 )
 
 
+def has_cookies_configured() -> bool:
+    return (
+        os.path.exists("/etc/secrets/cookies.txt")
+        or os.path.exists("cookies.txt")
+        or bool(os.environ.get("YOUTUBE_COOKIES", "").strip())
+    )
+
+
 def get_cookie_file() -> str | None:
+    tmp_path = "/tmp/cookies.txt"
     if os.path.exists("/etc/secrets/cookies.txt"):
-        return "/etc/secrets/cookies.txt"
+        shutil.copyfile("/etc/secrets/cookies.txt", tmp_path)
+        return tmp_path
     if os.path.exists("cookies.txt"):
-        return "cookies.txt"
+        shutil.copyfile("cookies.txt", tmp_path)
+        return tmp_path
     env_cookies = os.environ.get("YOUTUBE_COOKIES", "").strip()
     if env_cookies:
-        tmp_path = "/tmp/cookies.txt"
         with open(tmp_path, "w", encoding="utf-8") as f:
             f.write(env_cookies.replace("\\n", "\n"))
         return tmp_path
@@ -80,7 +91,7 @@ def extract_audio_sync(video_id: str) -> tuple[str, str, dict, str, list[dict]]:
             "noplaylist": True,
             "skip_download": True,
             "cachedir": False,
-            "source_address": "0.0.0.0",  # Força IPv4 no Render
+            "source_address": "0.0.0.0",
             "socket_timeout": 5,
             "retries": 0,
             "extractor_retries": 0,
@@ -163,14 +174,14 @@ async def debug_audio(video_id: str):
             "seconds": round(time.time() - t0, 2),
             "client": client_used,
             "mime": mime,
-            "has_cookies": bool(get_cookie_file()),
+            "has_cookies": has_cookies_configured(),
             "attempts": attempts,
         }
     except Exception as exc:
         return {
             "ok": False,
             "seconds": round(time.time() - t0, 2),
-            "has_cookies": bool(get_cookie_file()),
+            "has_cookies": has_cookies_configured(),
             "error": str(exc),
         }
 
