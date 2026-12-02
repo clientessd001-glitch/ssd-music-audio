@@ -10,6 +10,11 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 
+try:
+    import deno as deno_pkg
+except Exception:
+    deno_pkg = None
+
 STREAM_CACHE: dict[str, tuple[str, str, dict, float]] = {}
 IN_FLIGHT: dict[str, asyncio.Task] = {}
 EXTRACT_LOCK = asyncio.Semaphore(1)
@@ -64,6 +69,22 @@ class ExtractionError(RuntimeError):
         self.attempts = attempts
 
 
+class CaptureLogger:
+    def __init__(self):
+        self.warnings: list[str] = []
+
+    def debug(self, msg: str):
+        pass
+
+    def warning(self, msg: str):
+        if len(self.warnings) < 5:
+            self.warnings.append(str(msg)[:180])
+
+    def error(self, msg: str):
+        if len(self.warnings) < 5:
+            self.warnings.append(f"ERR: {str(msg)[:170]}")
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     global http_client
@@ -85,6 +106,17 @@ app.add_middleware(
     allow_headers=["*"],
     expose_headers=["Content-Range", "Content-Length", "Accept-Ranges"],
 )
+
+
+def get_deno_path() -> str | None:
+    if deno_pkg is not None:
+        try:
+            bin_path = deno_pkg.find_deno_bin()
+            if bin_path and os.path.exists(bin_path):
+                return bin_path
+        except Exception:
+            pass
+    return shutil.which("deno")
 
 
 def has_cookies_configured() -> bool:
@@ -236,7 +268,7 @@ async def try_innertube_direct(video_id: str, attempts_log: list[dict]) -> tuple
                 INNERTUBE_URL,
                 json=payload,
                 headers=cfg["headers"],
-                timeout=httpx.Timeout(8.0, connect=5.0),
+                timeout=httpx.Timeout(6.0, connect=4.0),
             )
             if res.status_code != 200:
                 attempts_log.append({
@@ -311,22 +343,22 @@ async def try_innertube_direct(video_id: str, attempts_log: list[dict]) -> tuple
 def extract_ytdlp_sync(video_id: str, attempts_log: list[dict]) -> tuple[str, str, dict, str]:
     url = f"https://www.youtube.com/watch?v={video_id}"
     cookie_file = get_cookie_file()
+    deno_path = get_deno_path()
+    js_runtimes = {"deno": {"path": deno_path}} if deno_path else {"deno": {}}
 
-    # Combina clientes sem cookies (android_vr/tv_embedded) e com cookies (web/tv/mweb)
+    # Com cookies, prioriza os clientes autenticados + EJS via Deno
     if cookie_file:
         client_attempts = [
-            ("android_vr", False),
             ("web", True),
             ("tv", True),
             ("mweb", True),
-            ("tv_embedded", False),
+            ("android_vr", False),
         ]
     else:
         client_attempts = [
             ("android_vr", False),
-            ("tv_embedded", False),
-            ("tv", False),
             ("web", False),
+            ("tv", False),
         ]
 
     last_error = "Nenhum extrator retornou áudio direto"
@@ -334,6 +366,7 @@ def extract_ytdlp_sync(video_id: str, attempts_log: list[dict]) -> tuple[str, st
     for client_name, use_cookies in client_attempts:
         t_start = time.time()
         label = f"ytdlp_{client_name}" + ("_ck" if use_cookies else "")
+        logger = CaptureLogger()
         yt_args: dict = {"player_client": [client_name]}
         if client_name == "android_vr":
             yt_args["player_skip"] = ["webpage"]
@@ -342,13 +375,15 @@ def extract_ytdlp_sync(video_id: str, attempts_log: list[dict]) -> tuple[str, st
             "format": "140/139/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/18/best[ext=mp4]/bestaudio/best",
             "ignore_no_formats_error": True,
             "quiet": True,
-            "no_warnings": True,
+            "no_warnings": False,
+            "logger": logger,
             "noplaylist": True,
             "skip_download": True,
             "cachedir": False,
-            "socket_timeout": 10,
+            "socket_timeout": 12,
             "retries": 1,
             "extractor_retries": 0,
+            "js_runtimes": js_runtimes,
             "extractor_args": {"youtube": yt_args},
         }
         if use_cookies and cookie_file:
@@ -374,20 +409,26 @@ def extract_ytdlp_sync(video_id: str, attempts_log: list[dict]) -> tuple[str, st
                         for f in (info.get("formats") or [])[:8]
                     ]
                     last_error = f"Sem stream direto em {label} (disponíveis: {avail})"
-                    attempts_log.append({
+                    entry = {
                         "client": label,
                         "ok": False,
                         "sec": round(time.time() - t_start, 2),
                         "error": last_error[:180],
-                    })
+                    }
+                    if logger.warnings:
+                        entry["warnings"] = logger.warnings
+                    attempts_log.append(entry)
         except Exception as exc:
             last_error = str(exc)
-            attempts_log.append({
+            entry = {
                 "client": label,
                 "ok": False,
                 "sec": round(time.time() - t_start, 2),
                 "error": last_error[:180],
-            })
+            }
+            if logger.warnings:
+                entry["warnings"] = logger.warnings
+            attempts_log.append(entry)
 
     raise ExtractionError(last_error, attempts_log)
 
@@ -395,12 +436,13 @@ def extract_ytdlp_sync(video_id: str, attempts_log: list[dict]) -> tuple[str, st
 async def extract_audio_best(video_id: str) -> tuple[str, str, dict, str, list[dict]]:
     attempts_log: list[dict] = []
 
-    # 1. Tentativa leve via Innertube (sem CPU do yt-dlp)
-    direct = await try_innertube_direct(video_id, attempts_log)
-    if direct:
-        return direct[0], direct[1], direct[2], direct[3], attempts_log
+    # Se não houver cookies configurados, tenta Innertube direto primeiro
+    if not has_cookies_configured():
+        direct = await try_innertube_direct(video_id, attempts_log)
+        if direct:
+            return direct[0], direct[1], direct[2], direct[3], attempts_log
 
-    # 2. Fallback para yt-dlp com múltiplos clientes e fallback progressivo
+    # Extração via yt-dlp com Deno (EJS) e cookies
     async with EXTRACT_LOCK:
         stream_url, mime, headers, source = await asyncio.to_thread(
             extract_ytdlp_sync, video_id, attempts_log
@@ -442,8 +484,9 @@ async def root():
     return {
         "status": "ok",
         "service": "ssd-music-audio",
-        "engine": "innertube+ytdlp",
+        "engine": "ytdlp+deno",
         "yt_dlp_version": yt_dlp.version.__version__,
+        "has_deno": bool(get_deno_path()),
     }
 
 
@@ -455,6 +498,7 @@ async def health():
 @app.get("/debug/{video_id}")
 async def debug_audio(video_id: str):
     t0 = time.time()
+    deno_path = get_deno_path()
     try:
         stream_url, mime, ydl_headers, source, attempts = await extract_audio_best(video_id)
         assert http_client is not None
@@ -473,6 +517,7 @@ async def debug_audio(video_id: str):
             "mime": mime,
             "stream_status": probe.status_code,
             "has_cookies": has_cookies_configured(),
+            "has_deno": bool(deno_path),
             "yt_dlp_version": yt_dlp.version.__version__,
             "attempts": attempts,
         }
@@ -481,6 +526,7 @@ async def debug_audio(video_id: str):
             "ok": False,
             "seconds": round(time.time() - t0, 2),
             "has_cookies": has_cookies_configured(),
+            "has_deno": bool(deno_path),
             "yt_dlp_version": yt_dlp.version.__version__,
             "error": str(exc)[:300],
             "attempts": exc.attempts,
@@ -490,6 +536,7 @@ async def debug_audio(video_id: str):
             "ok": False,
             "seconds": round(time.time() - t0, 2),
             "has_cookies": has_cookies_configured(),
+            "has_deno": bool(deno_path),
             "yt_dlp_version": yt_dlp.version.__version__,
             "error": str(exc)[:300],
         }
@@ -504,7 +551,6 @@ async def prepare_audio(video_id: str):
     if cached and (time.time() - cached[3]) < CACHE_TTL_SEC:
         return {"ready": True}
 
-    # Só pré-carrega se o servidor estiver livre para não travar a faixa atual
     if len(IN_FLIGHT) == 0:
         async def _preload():
             try:
