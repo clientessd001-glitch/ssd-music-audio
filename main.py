@@ -11,7 +11,7 @@ from fastapi.responses import StreamingResponse
 
 STREAM_CACHE: dict[str, tuple[str, str, dict, float]] = {}
 IN_FLIGHT: dict[str, asyncio.Task] = {}
-EXTRACT_LOCK = asyncio.Semaphore(1)  # Impede travar a CPU 0.1 do plano grátis
+EXTRACT_LOCK = asyncio.Semaphore(1)
 CACHE_TTL_SEC = 1800
 
 http_client: httpx.AsyncClient | None = None
@@ -54,23 +54,37 @@ def get_cookie_file() -> str | None:
     return None
 
 
-def extract_audio_sync(video_id: str) -> tuple[str, str, dict, str]:
+def extract_audio_sync(video_id: str) -> tuple[str, str, dict, str, list[dict]]:
     url = f"https://www.youtube.com/watch?v={video_id}"
     cookie_file = get_cookie_file()
 
-    client_attempts = [["web"], ["mweb"]] if cookie_file else [["android_vr"], ["ios"]]
+    client_attempts = (
+        ["tv", "mweb", "web"]
+        if cookie_file
+        else ["android_vr", "tv", "ios"]
+    )
+
+    attempts_log: list[dict] = []
     last_error = "Nenhum extrator retornou áudio"
 
-    for clients in client_attempts:
+    for client_name in client_attempts:
+        t_start = time.time()
+        yt_args: dict = {"player_client": [client_name]}
+        if client_name in ("tv", "android_vr", "ios"):
+            yt_args["player_skip"] = ["webpage"]
+
         ydl_opts = {
             "format": "140/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio",
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
             "skip_download": True,
+            "cachedir": False,
+            "source_address": "0.0.0.0",  # Força IPv4 no Render
             "socket_timeout": 5,
             "retries": 0,
-            "extractor_args": {"youtube": {"player_client": clients}},
+            "extractor_retries": 0,
+            "extractor_args": {"youtube": yt_args},
         }
         if cookie_file:
             ydl_opts["cookiefile"] = cookie_file
@@ -83,11 +97,22 @@ def extract_audio_sync(video_id: str) -> tuple[str, str, dict, str]:
                     ext = info.get("ext", "m4a")
                     mime = "audio/mp4" if ext in ("m4a", "mp4") else "audio/mpeg"
                     headers = info.get("http_headers") or {}
-                    return stream_url, mime, headers, clients[0]
+                    attempts_log.append({
+                        "client": client_name,
+                        "ok": True,
+                        "sec": round(time.time() - t_start, 2),
+                    })
+                    return stream_url, mime, headers, client_name, attempts_log
         except Exception as exc:
             last_error = str(exc)
+            attempts_log.append({
+                "client": client_name,
+                "ok": False,
+                "sec": round(time.time() - t_start, 2),
+                "error": last_error[:180],
+            })
 
-    raise RuntimeError(last_error)
+    raise RuntimeError(f"{last_error} | attempts={attempts_log}")
 
 
 async def get_audio_info(video_id: str) -> tuple[str, str, dict]:
@@ -100,7 +125,7 @@ async def get_audio_info(video_id: str) -> tuple[str, str, dict]:
     if task is None:
         async def _run():
             async with EXTRACT_LOCK:
-                stream_url, mime, headers, _ = await asyncio.to_thread(extract_audio_sync, video_id)
+                stream_url, mime, headers, _, _ = await asyncio.to_thread(extract_audio_sync, video_id)
                 return stream_url, mime, headers
 
         task = asyncio.create_task(_run())
@@ -132,13 +157,14 @@ async def debug_audio(video_id: str):
     t0 = time.time()
     try:
         async with EXTRACT_LOCK:
-            _, mime, _, client_used = await asyncio.to_thread(extract_audio_sync, video_id)
+            _, mime, _, client_used, attempts = await asyncio.to_thread(extract_audio_sync, video_id)
         return {
             "ok": True,
             "seconds": round(time.time() - t0, 2),
             "client": client_used,
             "mime": mime,
             "has_cookies": bool(get_cookie_file()),
+            "attempts": attempts,
         }
     except Exception as exc:
         return {
